@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "GPT & Gemini Image Downloader",
+  "version": "1.5.0",
+  "description": "Download all loaded images from the current ChatGPT or Gemini conversation with one button.",
+  "permissions": ["activeTab", "downloads", "scripting"],
+  "host_permissions": [
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*",
+    "https://gemini.google.com/*",
+    "https://*.googleusercontent.com/*",
+    "https://*.oaiusercontent.com/*",
+    "https://*.openai.com/*",
+    "https://*.blob.core.windows.net/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Download ChatGPT or Gemini images",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*", "https://gemini.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
