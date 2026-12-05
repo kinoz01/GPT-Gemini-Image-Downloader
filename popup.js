@@ -29,7 +29,7 @@ downloadButton.addEventListener("click", async () => {
     }
 
     const failed = response.failed?.length || 0;
-    setStatus(`Started ${response.started} download${response.started === 1 ? "" : "s"}${failed ? `; ${failed} failed` : ""}.`);
+    setStatus(response.status || `Started ${response.started} download${response.started === 1 ? "" : "s"}${failed ? `; ${failed} failed` : ""}.`);
   } catch (error) {
     setStatus(error && error.message ? error.message : String(error));
   } finally {

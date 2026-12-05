@@ -1,5 +1,5 @@
 (() => {
-  const SCRIPT_VERSION = "1.5.0";
+  const SCRIPT_VERSION = "1.9.0";
   const EXTENSION_ID = "gpt-image-downloader-root";
   const BUTTON_ID = "gpt-image-downloader-button";
   const TOAST_ID = "gpt-image-downloader-toast";
@@ -12,13 +12,18 @@
     return;
   }
 
+  window.__gptImageDownloaderCleanup?.();
   document.getElementById(EXTENSION_ID)?.remove();
   window.__gptImageDownloaderInstalled = true;
   window.__gptImageDownloaderVersion = SCRIPT_VERSION;
 
   let downloading = false;
+  let activeJob = null;
+  let route = conversationKey();
+  let previousImages = new Map();
+  let staleImages = new Map();
 
-  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  const onMessage = (message, sender, sendResponse) => {
     if (!message || message.type !== "GPT_IMAGE_DOWNLOADER_START") {
       return false;
     }
@@ -33,10 +38,39 @@
       });
 
     return true;
-  });
+  };
+  chrome.runtime.onMessage.addListener(onMessage);
+
+  // SPA navigation can leave the previous thread mounted during loading.
+  // Remember its actual nodes/sources, not a global cache of download URLs.
+  function syncConversation() {
+    const next = conversationKey();
+    if (route !== next) {
+      staleImages = previousImages;
+      route = next;
+      activeJob?.controller.abort();
+      document.getElementById(TOAST_ID)?.remove();
+    }
+    previousImages = new Map(getConversationRoots().flatMap((root) => Array.from(root.querySelectorAll("img")))
+      .filter((img) => !isHidden(img) && isLikelyConversationImage(img, bestImageSource(img), "img"))
+      .map((img) => [img, bestImageSource(img)]));
+    ensureButton();
+  }
+  const observer = new MutationObserver(syncConversation);
+  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "srcset", "hidden", "aria-hidden"] });
+  const routeTimer = setInterval(syncConversation, 200);
+  window.addEventListener("popstate", syncConversation);
+  window.__gptImageDownloaderCleanup = () => {
+    activeJob?.controller.abort();
+    clearInterval(routeTimer);
+    observer.disconnect();
+    window.removeEventListener("popstate", syncConversation);
+    chrome.runtime.onMessage.removeListener(onMessage);
+  };
 
   window.__gptImageDownloaderEnsureButton = ensureButton;
   ensureButton();
+  syncConversation();
 
   function ensureButton() {
     if (!isSupportedConversationPage() || document.getElementById(EXTENSION_ID)) {
@@ -46,9 +80,8 @@
     const root = document.createElement("div");
     root.id = EXTENSION_ID;
     const shadow = root.attachShadow({ mode: "open" });
-    shadow.innerHTML = `
-      <style>
-        :host {
+    const style = document.createElement("style");
+    style.textContent = `:host {
           all: initial;
           position: fixed;
           right: 18px;
@@ -61,15 +94,16 @@
           align-items: center;
           background: #111827;
           border: 1px solid rgba(255, 255, 255, 0.2);
-          border-radius: 8px;
+          border-radius: 14px;
           box-shadow: 0 10px 25px rgba(17, 24, 39, 0.28);
           color: #ffffff;
           cursor: pointer;
           display: inline-flex;
           font: 600 13px/1.1 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-          gap: 7px;
-          min-height: 38px;
-          padding: 0 12px;
+          justify-content: center;
+          width: 44px;
+          height: 44px;
+          padding: 0;
           white-space: nowrap;
         }
 
@@ -82,10 +116,11 @@
           opacity: 0.7;
         }
 
-        .icon {
-          font-size: 15px;
-          line-height: 1;
-        }
+        button:focus-visible { outline: 3px solid #5eead4; outline-offset: 3px; }
+        svg { width: 24px; height: 24px; }
+        button[aria-busy="true"] svg { animation: pulse 1s ease-in-out infinite alternate; }
+        @keyframes pulse { to { opacity: .35; } }
+        @media (prefers-reduced-motion: reduce) { button[aria-busy="true"] svg { animation: none; } }
 
         @media (max-width: 620px) {
           :host {
@@ -94,16 +129,28 @@
           }
 
           button {
-            min-height: 36px;
-            padding: 0 10px;
+            width: 40px;
+            height: 40px;
           }
-        }
-      </style>
-      <button id="${BUTTON_ID}" type="button" title="Download all loaded images from this conversation">
-        <span class="icon" aria-hidden="true">v</span>
-        <span>Download all images</span>
-      </button>
-    `;
+        }`;
+    const button = document.createElement("button");
+    button.id = BUTTON_ID;
+    button.type = "button";
+    button.title = "Download conversation images";
+    button.setAttribute("aria-label", button.title);
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    for (const [name, value] of Object.entries({ viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" })) svg.setAttribute(name, value);
+    for (const [tag, attrs] of [
+      ["path", { d: "M13 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-6" }],
+      ["circle", { cx: "8", cy: "8", r: "1.5" }],
+      ["path", { d: "m3 17 6-6 5 5 2-2M18 2v9m-3-3 3 3 3-3" }]
+    ]) {
+      const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+      svg.appendChild(node);
+    }
+    button.appendChild(svg);
+    shadow.append(style, button);
 
     shadow.getElementById(BUTTON_ID).addEventListener("click", () => {
       startDownload().catch((error) => {
@@ -115,72 +162,276 @@
   }
 
   async function startDownload() {
-    if (downloading) {
-      return { ok: false, error: "A download is already running." };
-    }
+    syncConversation();
+    if (downloading) return { ok: false, error: "A download is already running." };
 
+    const job = { route, controller: new AbortController(), decoded: new WeakMap() };
+    activeJob = job;
     downloading = true;
     setButtonBusy(true);
+    let started = 0;
+    let fullSizeCompleted = 0;
+    let found = 0;
+    const failed = [];
+    const seen = new Set();
+    const folder = `${IS_GEMINI ? "Gemini" : "GPT"} Images/${timestamp()}`;
+    let scroller;
+    let originalTop;
+    let scanFinished = false;
 
     try {
-      const images = collectConversationImages();
-      if (images.length === 0) {
-        const message = "No downloadable conversation images found. Scroll through the conversation first, then try again.";
-        showToast(message, "error");
-        return { ok: false, error: message, found: 0 };
+      showToast("Loading conversation images from the top. Keep this conversation open.");
+      await waitForConversation(job);
+      scroller = getConversationScroller();
+      originalTop = scroller?.scrollTop;
+      for await (const images of scanConversation(job, scroller)) {
+        for (const image of images) {
+          assertCurrentJob(job);
+          if (image.source === "img") {
+            if (!image.element.isConnected || isHidden(image.element)) continue;
+            await waitForImage(image.element, job);
+            if (!image.element.isConnected) continue;
+            image.url = bestImageSource(image.element);
+          }
+          const key = dedupeKey(image.url);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          found += 1;
+          image.filename = `${folder}/${IS_GEMINI ? "gemini" : "gpt"}-image-${String(found).padStart(3, "0")}.${guessExtension(image.url)}`;
+          setButtonBusy(true, `Downloading image ${found}`);
+          showToast(`Downloading image ${found}. ${started} downloaded or started.`);
+          if (image.nativeFullSize) {
+            const result = await downloadGeminiFullSize(image, job);
+            assertCurrentJob(job);
+            if (result.retry) {
+              seen.delete(key);
+              found -= 1;
+              continue;
+            }
+            if (result.ok) {
+              fullSizeCompleted += 1;
+              started += 1;
+              continue;
+            }
+            failed.push({ url: image.url, error: result.error });
+            if (result.fatal) throw new Error(result.error);
+            continue;
+          }
+          assertCurrentJob(job);
+          if (isLocalDownloadUrl(image.url) && !image.element.isConnected) {
+            failed.push({ url: image.url, error: "The image was unloaded before downloading." });
+            continue;
+          }
+          // One request at a time keeps navigation cancellation in this page,
+          // instead of leaving an old thread's batch queued in the worker.
+          const downloadUrl = await transferableImageUrl(image.url, job);
+          if (downloadUrl.startsWith("data:image/")) {
+            image.filename = image.filename.replace(/\.[^/.]+$/, `.${guessExtension(downloadUrl)}`);
+          }
+          assertCurrentJob(job);
+          const result = await chrome.runtime.sendMessage({
+            type: "GPT_IMAGE_DOWNLOADER_DOWNLOAD",
+            images: [{ url: downloadUrl, filename: image.filename }]
+          });
+          if (!result?.ok) throw new Error(result?.error || "Downloads could not be started.");
+          started += result.started || 0;
+          failed.push(...(result.failed || []));
+          assertCurrentJob(job);
+        }
       }
-
-      const prepared = prepareImagesForDownload(images);
-      const localDownloads = prepared.filter((image) => isLocalDownloadUrl(image.url));
-      const chromeDownloads = prepared.filter((image) => !isLocalDownloadUrl(image.url));
-
-      showToast(`Found ${prepared.length} image${prepared.length === 1 ? "" : "s"}. Starting downloads...`);
-
-      let localStarted = 0;
-      for (const image of localDownloads) {
-        triggerAnchorDownload(image.url, image.filename);
-        localStarted += 1;
-        await delay(80);
-      }
-
-      let backgroundResult = { ok: true, started: 0, failed: [] };
-      if (chromeDownloads.length > 0) {
-        backgroundResult = await chrome.runtime.sendMessage({
-          type: "GPT_IMAGE_DOWNLOADER_DOWNLOAD",
-          images: chromeDownloads
-        });
-      }
-
-      if (!backgroundResult || !backgroundResult.ok) {
-        throw new Error(backgroundResult?.error || "Downloads could not be started.");
-      }
-
-      const started = localStarted + (backgroundResult.started || 0);
-      const failed = backgroundResult.failed || [];
-      const status = failed.length
-        ? `Started ${started} download${started === 1 ? "" : "s"}; ${failed.length} failed.`
-        : `Started ${started} download${started === 1 ? "" : "s"}.`;
-
-      showToast(status, failed.length ? "error" : "success");
-      return { ok: started > 0, complete: failed.length === 0, found: prepared.length, started, failed };
+      if (!found) throw new Error("No downloadable images found in this conversation. Wait for the conversation to load, then try again.");
+      scanFinished = true;
+      const summary = fullSizeCompleted === started && fullSizeCompleted
+        ? `Saved ${fullSizeCompleted} full-size image${fullSizeCompleted === 1 ? "" : "s"}.`
+        : `Started ${started} download${started === 1 ? "" : "s"}${fullSizeCompleted ? ` (${fullSizeCompleted} full-size images saved)` : ""}.`;
+      const status = summary + (failed.length ? ` ${failed.length} failed. ${failed[0].error}` : "");
+      showToast(status, failed.length ? "warning" : "success");
+      return { ok: started > 0, complete: failed.length === 0, found, started, fullSizeCompleted, failed, status, error: started ? undefined : status };
+    } catch (error) {
+      const status = `${error.message || error}${started ? ` ${started} downloads had already started or finished.` : ""}`;
+      showToast(status, "error");
+      return { ok: false, complete: false, found, started, fullSizeCompleted, failed, status, error: status };
     } finally {
+      // Never move the new conversation when an old batch is cancelled.
+      if (scanFinished && !job.controller.signal.aborted && conversationKey() === job.route && scroller?.isConnected) scroller.scrollTop = originalTop;
+      if (activeJob === job) activeJob = null;
       downloading = false;
       setButtonBusy(false);
     }
   }
 
-  function collectConversationImages() {
-    const seen = new Set();
+  function conversationKey() {
+    return location.origin + location.pathname;
+  }
+
+  function assertCurrentJob(job) {
+    if (job.controller.signal.aborted || conversationKey() !== job.route) {
+      throw new Error("Download stopped because the conversation changed. Start again in the current conversation.");
+    }
+  }
+
+  function getConversationScroller() {
+    const root = getConversationRoots()[0];
+    const candidates = new Set();
+    for (let node = root; node; node = node.parentElement) candidates.add(node);
+    for (const node of root?.querySelectorAll("div, section, infinite-scroller, chat-history") || []) candidates.add(node);
+    for (const node of candidates) {
+      if (node.scrollHeight > node.clientHeight + 8 && /auto|scroll/.test(getComputedStyle(node).overflowY)) return node;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+
+  async function waitForConversation(job) {
+    // Give SPA navigation a chance to replace the old thread. Old image nodes
+    // stay excluded until their source changes, even if the request is slow.
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      await delay(200);
+      assertCurrentJob(job);
+      syncConversation();
+      if (attempt >= 2 && getConversationRoots().length &&
+          !Array.from(staleImages).some(([img, url]) => img.isConnected && !isHidden(img) && bestImageSource(img) === url)) return;
+    }
+    throw new Error("The conversation is still loading. Wait for it to finish, then try again.");
+  }
+
+  function isInViewport(element, scroller) {
+    if (isHidden(element)) return false;
+    // Gemini mounts a sized card containing an img with no src and no box.
+    let box = element.closest('generated-image, single-image, [data-testid="generated-image-preview"]') || element;
+    let rect = box.getBoundingClientRect();
+    // Lazy img nodes may have no layout box until their source arrives.
+    while (!rect.height && box.parentElement && !box.matches('main, [data-message-author-role], [data-testid^="conversation-turn-"]')) {
+      box = box.parentElement;
+      rect = box.getBoundingClientRect();
+    }
+    const scrollRect = scroller?.getBoundingClientRect();
+    const top = scrollRect?.height ? Math.max(0, scrollRect.top) : 0;
+    const bottom = scrollRect?.height ? Math.min(window.innerHeight, scrollRect.bottom) : window.innerHeight;
+    return rect.bottom > top && rect.top < bottom;
+  }
+
+  function imageIsLoaded(img) {
+    // complete is also true for an img with no src or a broken source.
+    return Boolean((img.currentSrc || img.getAttribute("src"))?.trim()) &&
+      img.complete && img.naturalWidth > 0 && img.naturalHeight > 0;
+  }
+
+  async function waitForImage(img, job) {
+    let lastSource = "";
+    let stable = 0;
+    for (let attempt = 0; attempt < 300; attempt += 1) {
+      assertCurrentJob(job);
+      if (!img.isConnected) return;
+      const source = img.currentSrc || img.getAttribute("src") || "";
+      if (imageIsLoaded(img)) {
+        if (job.decoded.get(img)?.source === source && job.decoded.get(img)?.validated) return;
+        if (typeof img.decode === "function" && job.decoded.get(img)?.source !== source) {
+          const state = { source, ready: false };
+          job.decoded.set(img, state);
+          // Poll alongside decode so navigation and the loading deadline can
+          // still stop a hung decode; never leave an unhandled rejection.
+          img.decode().then(() => { state.ready = true; }, () => { state.ready = false; });
+        }
+        const decoded = typeof img.decode !== "function" || job.decoded.get(img)?.ready;
+        stable = decoded && source === lastSource ? stable + 1 : 0;
+        if (stable >= 3) {
+          job.decoded.set(img, { source, ready: true, validated: true });
+          return;
+        }
+      } else {
+        job.decoded.delete(img);
+        stable = 0;
+      }
+      lastSource = source;
+      await delay(200);
+    }
+    throw new Error("An image did not finish loading within 60 seconds. Stopped here so it is not skipped. Wait for it to load, then try again.");
+  }
+
+  async function settleImages(job, scroller = getConversationScroller()) {
+    let signature = "";
+    let stable = 0;
+    for (let attempt = 0; attempt < 300; attempt += 1) {
+      await delay(200);
+      assertCurrentJob(job);
+      const roots = getConversationRoots();
+      const images = roots.flatMap((root) => Array.from(root.querySelectorAll("img"))).filter((img) => isInViewport(img, scroller));
+      const placeholders = roots.flatMap((root) => Array.from(root.querySelectorAll('generated-image, single-image, [data-testid="generated-image-preview"], [aria-busy="true"], [data-loading-indicator]')))
+        .filter((node) => isInViewport(node, scroller));
+      const pending = images.some((img) => !imageIsLoaded(img)) || placeholders.some((node) =>
+        node.getAttribute("aria-busy") === "true" || node.hasAttribute("data-loading-indicator") ||
+        (!node.querySelector("img") && !node.querySelector('[role="status"]:not([aria-busy="true"])')));
+      const next = images.map((img) => (img.currentSrc || img.getAttribute("src") || "") + ":" + img.naturalWidth).join("\n") +
+        `|${placeholders.length}|${scroller?.scrollHeight}`;
+      stable = next === signature && !pending ? stable + 1 : 0;
+      signature = next;
+      if (stable >= 6) {
+        for (const img of images) await waitForImage(img, job);
+        // decode can take long enough for another card/source to mount.
+        const current = roots.flatMap((root) => Array.from(root.querySelectorAll("img"))).filter((img) => isInViewport(img, scroller));
+        if (current.length === images.length && current.every((img, index) => img === images[index] && imageIsLoaded(img) &&
+            (typeof img.decode !== "function" || job.decoded.get(img)?.source === (img.currentSrc || img.getAttribute("src"))))) return;
+        stable = 0;
+      }
+    }
+    throw new Error("Images in this section are still loading after 60 seconds. Stopped here so they are not skipped. Wait for them to load, then try again.");
+  }
+
+  async function* scanConversation(job, scroller) {
+    // Repeatedly reaching the top also loads histories that prepend old turns.
+    for (let pass = 0, stable = 0; pass < 30 && stable < 3; pass += 1) {
+      const height = scroller?.scrollHeight;
+      if (scroller) scroller.scrollTop = 0;
+      await settleImages(job, scroller);
+      stable = scroller?.scrollHeight === height && (scroller?.scrollTop || 0) < 2 ? stable + 1 : 0;
+      if (pass === 29 && stable < 3) throw new Error("Older messages are still loading. Run another batch after they finish.");
+    }
+    let bottomStable = 0;
+    for (let step = 0; step < 400; step += 1) {
+      assertCurrentJob(job);
+      const top = scroller?.scrollTop || 0;
+      const height = scroller?.scrollHeight || 0;
+      // Downloading/decode can replace a lazy image or mount another one. Drain
+      // the section again before advancing; the caller deduplicates saved URLs.
+      let drained = false;
+      for (let pass = 0; pass < 20; pass += 1) {
+        await settleImages(job, scroller);
+        const images = collectConversationImages(scroller);
+        const signature = images.map((image) => dedupeKey(image.url)).join("\n");
+        yield images;
+        await settleImages(job, scroller);
+        if (collectConversationImages(scroller).map((image) => dedupeKey(image.url)).join("\n") === signature) {
+          drained = true;
+          break;
+        }
+      }
+      if (!drained) throw new Error("Images in this section keep changing. Stopped here; try again when generation finishes.");
+      assertCurrentJob(job);
+      if (!scroller?.isConnected) throw new Error("The conversation view was replaced. Start again in the current conversation.");
+      // A native download scrolls to its image; resume the traversal position.
+      const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const atBottom = top >= max - 2;
+      scroller.scrollTop = atBottom ? max : Math.min(max, top + Math.max(100, scroller.clientHeight * 0.5));
+      await settleImages(job, scroller);
+      bottomStable = atBottom && scroller.scrollHeight === height ? bottomStable + 1 : 0;
+      if (bottomStable >= 3) return;
+    }
+    throw new Error("Stopped after scanning a very long conversation. Download the remaining section separately.");
+  }
+
+  function collectConversationImages(scroller) {
+    const seen = new Map();
     const results = [];
 
     for (const root of getConversationRoots()) {
       for (const element of root.querySelectorAll("img, a[href], [style]")) {
+        if (!isInViewport(element, scroller)) continue;
         if (element.matches("img")) {
           addCandidate(results, seen, bestImageSource(element), element, "img");
         } else if (element.matches("a[href]")) {
           // The image's source already covers linked previews; do not download
           // the link as well when it is another rendition of the same image.
-          if (!IS_GEMINI || !element.querySelector("img")) {
+          if (!element.querySelector("img")) {
             addCandidate(results, seen, element.href, element, "link");
           }
         }
@@ -198,22 +449,149 @@
 
   function addCandidate(results, seen, rawUrl, element, source) {
     const url = absoluteUrl(rawUrl);
-    if (!url || !isDownloadableUrl(url) || !isLikelyConversationImage(element, url, source)) {
+    if (!url || !isDownloadableUrl(url) || isHidden(element) || staleImages.get(element) === url ||
+        !isLikelyConversationImage(element, url, source)) {
       return;
     }
 
     const key = dedupeKey(url);
     if (seen.has(key)) {
+      const previous = seen.get(key);
+      if (source === "img" && previous.source !== "img") {
+        previous.element = element;
+        previous.source = source;
+        previous.nativeFullSize = IS_GEMINI && isGeminiGeneratedImage(element, url);
+      }
       return;
     }
 
-    seen.add(key);
-    results.push({
+    const candidate = {
       url,
       source,
+      element,
+      nativeFullSize: IS_GEMINI && isGeminiGeneratedImage(element, url),
       index: results.length,
       width: imageWidth(element),
       height: imageHeight(element)
+    };
+    seen.set(key, candidate);
+    results.push(candidate);
+  }
+
+  function isGeminiGeneratedImage(element, url) {
+    if (element.closest("user-query")) {
+      return false;
+    }
+    return Boolean(element.closest("generated-image") || findGeminiDownloadButton(element) ||
+      (isGoogleImageUrl(url) && /^\/(?:rd-)?gg(?:-dl)?\//.test(new URL(url).pathname)) ||
+      (element.closest("model-response") && isLocalDownloadUrl(url) && element.closest("single-image")));
+  }
+
+  function findGeminiDownloadButton(element) {
+    const selector = [
+      "download-generated-image-button",
+      '[data-test-id="download-generated-image-button"]',
+      '[data-test-id="image-download-button"]',
+      'button[aria-label*="download full size" i]',
+      'button[title*="download full size" i]',
+      'gem-icon-button[arialabel*="download full size" i]'
+    ].join(", ");
+
+    for (let scope = element; scope && !scope.matches("body, main, chat-history, user-query"); scope = scope.parentElement) {
+      // Never borrow another image's control from a shared gallery/response.
+      const sources = new Set(Array.from(scope.querySelectorAll("img"))
+        .filter((img) => isLikelyConversationImage(img, bestImageSource(img), "img"))
+        .map((img) => dedupeKey(bestImageSource(img))));
+      if (sources.size > 1) {
+        return null;
+      }
+      const control = scope.querySelector(selector);
+      if (control) {
+        return control.matches("button") ? control : control.querySelector('button, [role="button"]') || control;
+      }
+      if (scope.matches("model-response")) {
+        break;
+      }
+    }
+    return null;
+  }
+
+  function isCurrentImage(image) {
+    return image.element.isConnected && !isHidden(image.element) &&
+      (image.source !== "img" || dedupeKey(bestImageSource(image.element)) === dedupeKey(image.url));
+  }
+
+  async function downloadGeminiFullSize(image, job) {
+    assertCurrentJob(job);
+    if (!image.element.isConnected) {
+      return { ok: false, error: "An image was unloaded. Scroll to it and try again." };
+    }
+
+    image.element.scrollIntoView?.({ block: "center", behavior: "instant" });
+    await waitForImage(image.element, job);
+    if (!isCurrentImage(image)) return { ok: false, retry: true };
+    // Some Gemini versions mount the download control only on hover.
+    for (const hoverTarget of new Set([image.element, image.element.closest("generated-image, single-image")])) {
+      if (!hoverTarget) continue;
+      hoverTarget.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, view: window }));
+      hoverTarget.dispatchEvent(new MouseEvent("mouseenter", { view: window }));
+      if (typeof PointerEvent === "function") hoverTarget.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }));
+    }
+    let button = findGeminiDownloadButton(image.element);
+    for (let attempt = 0; (!button || button.disabled || button.getAttribute("aria-disabled") === "true") && attempt < 300; attempt += 1) {
+      await delay(200);
+      assertCurrentJob(job);
+      if (!isCurrentImage(image)) return { ok: false, retry: true };
+      button = findGeminiDownloadButton(image.element);
+    }
+    if (!button || button.disabled || button.getAttribute("aria-disabled") === "true") {
+      return { ok: false, error: "Gemini's full-size download button is unavailable after waiting 60 seconds. No preview was saved." };
+    }
+
+    return new Promise((resolve) => {
+      const port = chrome.runtime.connect({ name: "GPT_IMAGE_DOWNLOADER_GEMINI_FULL_SIZE" });
+      let settled = false;
+      let clicked = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(heartbeat);
+        clearTimeout(timeout);
+        job.controller.signal.removeEventListener("abort", cancel);
+        port.disconnect();
+        resolve(result);
+      };
+      const cancel = () => finish({ ok: false, fatal: true, error: "The conversation changed." });
+      // Messages keep the MV3 worker alive while Gemini prepares the original.
+      const heartbeat = setInterval(() => port.postMessage({ type: "ping" }), 15000);
+      const timeout = setTimeout(() => finish({
+        ok: false, fatal: true,
+        error: "The full-size download timed out. Check Chrome Downloads before trying again."
+      }), 240000);
+      job.controller.signal.addEventListener("abort", cancel, { once: true });
+      port.onDisconnect.addListener(() => finish({
+        ok: false, fatal: true,
+        error: chrome.runtime.lastError?.message || "The full-size download connection closed. Refresh the page and try again."
+      }));
+      port.onMessage.addListener((message) => {
+        if (message.type === "ready" && !clicked) {
+          if (conversationKey() !== job.route || job.controller.signal.aborted) {
+            cancel();
+            return;
+          }
+          if (!button.isConnected || !isCurrentImage(image)) {
+            finish({ ok: false, retry: true });
+            return;
+          }
+          clicked = true;
+          showToast("Waiting for Gemini’s full-size original to finish downloading.");
+          button.focus({ preventScroll: true });
+          button.click();
+        } else if (message.type === "result") {
+          finish(message);
+        }
+      });
+      port.postMessage({ type: "prepare", filename: image.filename });
     });
   }
 
@@ -307,19 +685,6 @@
   function imageHeight(element) {
     const rect = element.getBoundingClientRect();
     return Math.round(Math.max(rect.height || 0, element.naturalHeight || 0, element.clientHeight || 0));
-  }
-
-  function prepareImagesForDownload(images) {
-    const folder = `${IS_GEMINI ? "Gemini" : "GPT"} Images/${timestamp()}`;
-    const prefix = IS_GEMINI ? "gemini" : "gpt";
-    return images.map((image, index) => {
-      const number = String(index + 1).padStart(3, "0");
-      const extension = guessExtension(image.url);
-      return {
-        url: image.url,
-        filename: `${folder}/${prefix}-image-${number}.${extension}`
-      };
-    });
   }
 
   function isDownloadableUrl(url) {
@@ -477,15 +842,20 @@
     return IMAGE_EXTENSIONS.has(extension) ? extension : "png";
   }
 
-  function triggerAnchorDownload(url, filename) {
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = filename.split("/").pop() || "gpt-image.png";
-    anchor.rel = "noopener";
-    anchor.style.display = "none";
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
+  async function transferableImageUrl(url, job) {
+    if (!url.startsWith("blob:")) return url;
+    const response = await fetch(url, { signal: job.controller.signal });
+    if (!response.ok) throw new Error("The image could not be read from this conversation.");
+    const blob = await response.blob();
+    if (blob.size > 32 * 1024 * 1024) throw new Error("This image exceeds the 32 MB transfer limit. Download it individually.");
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error("The loaded image could not be read."));
+      reader.readAsDataURL(blob);
+    });
+    assertCurrentJob(job);
+    return dataUrl;
   }
 
   function timestamp() {
@@ -502,7 +872,7 @@
     ].join("-");
   }
 
-  function setButtonBusy(isBusy) {
+  function setButtonBusy(isBusy, label = "Downloading...") {
     const button = document
       .getElementById(EXTENSION_ID)
       ?.shadowRoot
@@ -513,7 +883,9 @@
     }
 
     button.disabled = isBusy;
-    button.querySelector("span:last-child").textContent = isBusy ? "Downloading..." : "Download all images";
+    button.setAttribute("aria-busy", String(isBusy));
+    button.setAttribute("aria-label", isBusy ? label : "Download conversation images");
+    button.title = isBusy ? label : "Download conversation images";
   }
 
   function showToast(message, tone = "info") {
@@ -535,25 +907,33 @@
       "box-shadow: 0 12px 30px rgba(17, 24, 39, 0.25)",
       "font: 500 13px/1.35 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
       "color: #fff",
-      `background: ${tone === "error" ? "#b42318" : tone === "success" ? "#067647" : "#111827"}`
+      `background: ${tone === "error" ? "#b42318" : tone === "success" ? "#067647" : tone === "warning" ? "#92400e" : "#111827"}`
     ].join(";");
 
     document.documentElement.appendChild(toast);
-    window.setTimeout(() => toast.remove(), tone === "error" ? 6500 : 4200);
+    window.setTimeout(() => toast.remove(), tone === "error" || tone === "warning" ? 10000 : 4200);
   }
 
   function getConversationRoots() {
-    if (IS_GEMINI) {
-      const turns = document.querySelectorAll("model-response, user-query");
-      if (turns.length) {
-        return turns;
-      }
-    }
+    const containers = Array.from(document.querySelectorAll(IS_GEMINI ? "chat-history" : 'main, [role="main"]')).filter((node) => !isHidden(node));
+    // A hidden cached conversation may remain mounted next to the active one.
+    const container = containers.at(-1);
+    const selector = IS_GEMINI ? "model-response, user-query" : '[data-message-author-role], [data-testid^="conversation-turn-"]';
+    const turns = Array.from((container || document).querySelectorAll(selector)).filter((node) => !isHidden(node));
+    if (turns.length) return turns.filter((node) => !turns.some((other) => other !== node && other.contains(node)));
+    return container ? [container] : [];
+  }
 
-    return [
-      (IS_GEMINI && document.querySelector("chat-history")) ||
-      document.querySelector("main") || document.querySelector('[role="main"]') || document.body
-    ];
+  function isHidden(element) {
+    for (let node = element; node && node !== document.documentElement; node = node.parentElement) {
+      if (node.hidden || node.hasAttribute("inert") || node.getAttribute("aria-hidden") === "true") return true;
+      const style = getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden" || style.contentVisibility === "hidden") return true;
+      const owner = node.getAttribute("data-conversation-id");
+      const current = location.pathname.match(/\/(?:c|app)\/([^/]+)/)?.[1];
+      if (owner && current && owner !== current) return true;
+    }
+    return false;
   }
 
   function isSupportedConversationPage() {

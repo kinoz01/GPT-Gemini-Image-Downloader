@@ -1,6 +1,6 @@
 {
   "name": "gpt-image-downloader",
-  "version": "1.5.0",
+  "version": "1.9.0",
   "private": true,
   "scripts": {
     "test": "node --test"
