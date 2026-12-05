@@ -1,3 +1,63 @@
+// A batch belongs to its source tab, not whichever tab is currently active.
+const batchTabs = new Map();
+function supportedBatchSender(sender) {
+  try {
+    return Number.isInteger(sender.tab?.id) && new URL(sender.url).protocol === "https:" &&
+      ["chatgpt.com", "chat.openai.com", "gemini.google.com"].includes(new URL(sender.url).hostname);
+  } catch { return false; }
+}
+async function releaseBatch(tabId, id) {
+  const batch = batchTabs.get(tabId);
+  if (!batch || batch.id !== id) return;
+  batchTabs.delete(tabId);
+  clearTimeout(batch.timer);
+  try { await chrome.tabs.update(tabId, { autoDiscardable: batch.autoDiscardable }); } catch { /* Tab closed. */ }
+}
+async function retainBatch(sender, id) {
+  const tabId = sender.tab.id;
+  const previous = batchTabs.get(tabId);
+  if (previous) await releaseBatch(tabId, previous.id);
+  const tab = await chrome.tabs.get(tabId);
+  const batch = { id, route: new URL(sender.url).origin + new URL(sender.url).pathname, autoDiscardable: tab.autoDiscardable !== false };
+  await chrome.tabs.update(tabId, { autoDiscardable: false });
+  batchTabs.set(tabId, batch);
+  const tick = async () => {
+    if (batchTabs.get(tabId) !== batch) return;
+    try {
+      // A bounded API heartbeat also keeps the MV3 worker alive while a site's
+      // native download is pending. Never activate or focus the source tab.
+      const current = await chrome.tabs.get(tabId);
+      if (new URL(current.url).origin + new URL(current.url).pathname !== batch.route) {
+        await releaseBatch(tabId, id);
+        return;
+      }
+    } catch { await releaseBatch(tabId, id); return; }
+    if (batchTabs.get(tabId) === batch) batch.timer = setTimeout(tick, 10000);
+  };
+  batch.timer = setTimeout(tick, 10000);
+}
+chrome.tabs.onRemoved.addListener((tabId) => {
+  const batch = batchTabs.get(tabId);
+  if (batch) { clearTimeout(batch.timer); batchTabs.delete(tabId); }
+});
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  // Reloading the same URL destroys the old content script too.
+  const batch = batchTabs.get(tabId);
+  if (batch && change.status === "loading") releaseBatch(tabId, batch.id);
+});
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (!supportedBatchSender(sender)) return false;
+  if (message?.type === "GPT_IMAGE_DOWNLOADER_WAIT") {
+    const ms = Math.min(1000, Math.max(0, Number(message.ms) || 0));
+    setTimeout(() => respond({ ok: true }), ms);
+    return true;
+  }
+  if (!["GPT_IMAGE_DOWNLOADER_BATCH_BEGIN", "GPT_IMAGE_DOWNLOADER_BATCH_END"].includes(message?.type)) return false;
+  const action = message.type.endsWith("BEGIN") ? retainBatch(sender, message.id) : releaseBatch(sender.tab.id, message.id);
+  action.then(() => respond({ ok: true }), error => respond({ ok: false, error: error.message }));
+  return true;
+});
+
 // Gemini obtains the original through its own signed-in download flow. Watch
 // one native download at a time; downloading the conversation img.src instead
 // can save a smaller, compressed preview, even with a different size suffix.

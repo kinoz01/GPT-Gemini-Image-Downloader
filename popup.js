@@ -31,7 +31,10 @@ downloadButton.addEventListener("click", async () => {
     const failed = response.failed?.length || 0;
     setStatus(response.status || `Started ${response.started} download${response.started === 1 ? "" : "s"}${failed ? `; ${failed} failed` : ""}.`);
   } catch (error) {
-    setStatus(error && error.message ? error.message : String(error));
+    const message = error && error.message ? error.message : String(error);
+    setStatus(/extension context invalidated/i.test(message)
+      ? "The extension was reloaded. Refresh the conversation tab and reopen this popup, then try again."
+      : message);
   } finally {
     setBusy(false);
   }

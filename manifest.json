@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GPT & Gemini Image Downloader",
-  "version": "1.9.0",
+  "version": "1.11.0",
   "description": "Download images from the current ChatGPT or Gemini conversation, automatically loading older messages.",
   "permissions": [
     "activeTab",

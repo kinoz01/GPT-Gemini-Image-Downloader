@@ -1,5 +1,5 @@
 (() => {
-  const SCRIPT_VERSION = "1.9.0";
+  const SCRIPT_VERSION = "1.11.0";
   const EXTENSION_ID = "gpt-image-downloader-root";
   const BUTTON_ID = "gpt-image-downloader-button";
   const TOAST_ID = "gpt-image-downloader-toast";
@@ -12,10 +12,32 @@
     return;
   }
 
-  window.__gptImageDownloaderCleanup?.();
+  try { window.__gptImageDownloaderCleanup?.(); } catch { /* Previous extension context was invalidated. */ }
   document.getElementById(EXTENSION_ID)?.remove();
   window.__gptImageDownloaderInstalled = true;
   window.__gptImageDownloaderVersion = SCRIPT_VERSION;
+
+  const RELOAD_MESSAGE = "The extension was reloaded or updated. Refresh this conversation tab, then start the download again.";
+  let contextInvalid = false;
+  function runtimeAvailable() {
+    try { return Boolean(chrome.runtime?.id); } catch { return false; }
+  }
+  function invalidateContext() {
+    if (contextInvalid) return;
+    contextInvalid = true;
+    window.__gptImageDownloaderInstalled = false;
+    window.__gptImageDownloaderCleanup?.();
+    setButtonBusy(false);
+    showToast(RELOAD_MESSAGE, "error");
+  }
+  function errorMessage(error) {
+    const message = error?.message || String(error);
+    if (contextInvalid || !runtimeAvailable() || /extension context invalidated/i.test(message)) {
+      invalidateContext();
+      return RELOAD_MESSAGE;
+    }
+    return message;
+  }
 
   let downloading = false;
   let activeJob = null;
@@ -28,12 +50,15 @@
       return false;
     }
 
-    startDownload()
-      .then((result) => sendResponse(result))
+    const respond = (result) => {
+      try { sendResponse(result); } catch { /* The requesting context was closed or reloaded. */ }
+    };
+    startDownload(message.mode)
+      .then(respond)
       .catch((error) => {
-        sendResponse({
+        respond({
           ok: false,
-          error: error && error.message ? error.message : String(error)
+          error: errorMessage(error)
         });
       });
 
@@ -44,6 +69,7 @@
   // SPA navigation can leave the previous thread mounted during loading.
   // Remember its actual nodes/sources, not a global cache of download URLs.
   function syncConversation() {
+    if (!runtimeAvailable() || contextInvalid) { invalidateContext(); return; }
     const next = conversationKey();
     if (route !== next) {
       staleImages = previousImages;
@@ -65,7 +91,7 @@
     clearInterval(routeTimer);
     observer.disconnect();
     window.removeEventListener("popstate", syncConversation);
-    chrome.runtime.onMessage.removeListener(onMessage);
+    try { chrome.runtime.onMessage.removeListener(onMessage); } catch { /* Old runtime is gone. */ }
   };
 
   window.__gptImageDownloaderEnsureButton = ensureButton;
@@ -107,6 +133,22 @@
           white-space: nowrap;
         }
 
+        .dock { position: relative; padding: 8px; margin: -8px; }
+        .actions {
+          position: absolute; right: 100%; top: 0; padding: 8px 0 8px 8px;
+          opacity: 0; visibility: hidden; transform: translateX(18px) scale(.82);
+          transform-origin: right center; pointer-events: none;
+          transition: opacity 180ms ease, transform 260ms cubic-bezier(.2,.8,.2,1), visibility 180ms;
+        }
+        .dock:hover .actions, .dock:focus-within .actions, .dock[data-open] .actions {
+          opacity: 1; visibility: visible; transform: translateX(0) scale(1); pointer-events: auto;
+        }
+        button { transition: background 180ms ease, transform 180ms ease, box-shadow 180ms ease; }
+        button.loaded { background: #0f766e; border-color: #5eead455; }
+        button.loaded:hover { background: #115e59; }
+        button:not(:disabled):hover { transform: translateY(-3px); box-shadow: 0 12px 28px #0005; }
+        button:not(:disabled):active { transform: translateY(0) scale(.95); }
+        @media (prefers-reduced-motion: reduce) { .actions, button { transition: none; } }
         button:hover {
           background: #0f172a;
         }
@@ -150,9 +192,41 @@
       svg.appendChild(node);
     }
     button.appendChild(svg);
-    shadow.append(style, button);
+    const dock = document.createElement("div");
+    dock.className = "dock";
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    const loadedButton = button.cloneNode(true);
+    loadedButton.id = BUTTON_ID + "-loaded";
+    loadedButton.title = "Download loaded images (no scrolling)";
+    loadedButton.setAttribute("aria-label", loadedButton.title);
+    loadedButton.dataset.label = loadedButton.title;
+    loadedButton.className = "loaded";
+    button.title = "Download full conversation (scroll from top)";
+    button.setAttribute("aria-label", button.title);
+    button.dataset.label = button.title;
+    // Give the scan action an upward arrow; the loaded action keeps the image/download icon.
+    button.querySelector("svg").replaceChildren();
+    for (const d of ["M12 16V3m-4 4 4-4 4 4", "M4 13v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6", "M4 10h3m10 0h3"]) {
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", d);
+      button.querySelector("svg").appendChild(path);
+    }
+    actions.appendChild(loadedButton);
+    dock.append(button, actions);
+    shadow.append(style, dock);
+    loadedButton.addEventListener("click", () => {
+      startDownload("loaded").catch(error => showToast(errorMessage(error), "error"));
+    });
+    dock.addEventListener("keydown", event => {
+      if (event.key === "Escape") { dock.removeAttribute("data-open"); shadow.activeElement?.blur(); }
+    });
 
-    shadow.getElementById(BUTTON_ID).addEventListener("click", () => {
+    shadow.getElementById(BUTTON_ID).addEventListener("click", event => {
+      if (event.detail > 0 && window.matchMedia?.("(hover: none)").matches && !dock.hasAttribute("data-open")) {
+        dock.setAttribute("data-open", "");
+        return;
+      }
       startDownload().catch((error) => {
         showToast(error && error.message ? error.message : String(error), "error");
       });
@@ -161,11 +235,17 @@
     document.documentElement.appendChild(root);
   }
 
-  async function startDownload() {
+  async function startDownload(mode = "full") {
+    mode = mode === "loaded" ? "loaded" : "full";
+    if (contextInvalid || !runtimeAvailable()) {
+      invalidateContext();
+      showToast(RELOAD_MESSAGE, "error");
+      return { ok: false, complete: false, error: RELOAD_MESSAGE, status: RELOAD_MESSAGE };
+    }
     syncConversation();
     if (downloading) return { ok: false, error: "A download is already running." };
 
-    const job = { route, controller: new AbortController(), decoded: new WeakMap() };
+    const job = { id: crypto.randomUUID(), mode, route, controller: new AbortController(), decoded: new WeakMap() };
     activeJob = job;
     downloading = true;
     setButtonBusy(true);
@@ -180,13 +260,17 @@
     let scanFinished = false;
 
     try {
-      showToast("Loading conversation images from the top. Keep this conversation open.");
+      const retained = await chrome.runtime.sendMessage({ type: "GPT_IMAGE_DOWNLOADER_BATCH_BEGIN", id: job.id });
+      if (!retained?.ok) throw new Error(retained?.error || "Could not start the background batch. Reload the extension and refresh this page.");
+      showToast(mode === "loaded" ? "Downloading already-loaded images without scrolling." : "Loading conversation images. You can switch tabs; leave this conversation open.");
       await waitForConversation(job);
       scroller = getConversationScroller();
       originalTop = scroller?.scrollTop;
-      for await (const images of scanConversation(job, scroller)) {
+      const batches = mode === "loaded" ? [collectConversationImages(scroller, true)] : scanConversation(job, scroller);
+      for await (const images of batches) {
         for (const image of images) {
           assertCurrentJob(job);
+          if (mode === "loaded" && (!isCurrentImage(image) || !imageIsLoaded(image.element))) continue;
           if (image.source === "img") {
             if (!image.element.isConnected || isHidden(image.element)) continue;
             await waitForImage(image.element, job);
@@ -239,7 +323,7 @@
           assertCurrentJob(job);
         }
       }
-      if (!found) throw new Error("No downloadable images found in this conversation. Wait for the conversation to load, then try again.");
+      if (!found) throw new Error(mode === "loaded" ? "No loaded images found in this conversation. Wait for an image to load or use the full-conversation mode." : "No downloadable images found in this conversation. Wait for the conversation to load, then try again.");
       scanFinished = true;
       const summary = fullSizeCompleted === started && fullSizeCompleted
         ? `Saved ${fullSizeCompleted} full-size image${fullSizeCompleted === 1 ? "" : "s"}.`
@@ -248,12 +332,13 @@
       showToast(status, failed.length ? "warning" : "success");
       return { ok: started > 0, complete: failed.length === 0, found, started, fullSizeCompleted, failed, status, error: started ? undefined : status };
     } catch (error) {
-      const status = `${error.message || error}${started ? ` ${started} downloads had already started or finished.` : ""}`;
+      const status = `${errorMessage(error)}${started ? ` ${started} downloads had already started or finished.` : ""}`;
       showToast(status, "error");
       return { ok: false, complete: false, found, started, fullSizeCompleted, failed, status, error: status };
     } finally {
+      try { await chrome.runtime.sendMessage({ type: "GPT_IMAGE_DOWNLOADER_BATCH_END", id: job.id }); } catch { /* Extension reloaded. */ }
       // Never move the new conversation when an old batch is cancelled.
-      if (scanFinished && !job.controller.signal.aborted && conversationKey() === job.route && scroller?.isConnected) scroller.scrollTop = originalTop;
+      if (mode === "full" && scanFinished && !job.controller.signal.aborted && conversationKey() === job.route && scroller?.isConnected) scroller.scrollTop = originalTop;
       if (activeJob === job) activeJob = null;
       downloading = false;
       setButtonBusy(false);
@@ -265,6 +350,7 @@
   }
 
   function assertCurrentJob(job) {
+    if (contextInvalid || !runtimeAvailable()) throw new Error(errorMessage(new Error(RELOAD_MESSAGE)));
     if (job.controller.signal.aborted || conversationKey() !== job.route) {
       throw new Error("Download stopped because the conversation changed. Start again in the current conversation.");
     }
@@ -294,8 +380,8 @@
     throw new Error("The conversation is still loading. Wait for it to finish, then try again.");
   }
 
-  function isInViewport(element, scroller) {
-    if (isHidden(element)) return false;
+  function isInViewport(element, scroller, placeholder = false) {
+    if (isHidden(element, placeholder)) return false;
     // Gemini mounts a sized card containing an img with no src and no box.
     let box = element.closest('generated-image, single-image, [data-testid="generated-image-preview"]') || element;
     let rect = box.getBoundingClientRect();
@@ -348,6 +434,35 @@
     throw new Error("An image did not finish loading within 60 seconds. Stopped here so it is not skipped. Wait for it to load, then try again.");
   }
 
+  function imagePlaceholders(root) {
+    const explicit = Array.from(root.querySelectorAll('generated-image, single-image, [data-web-image-tile], [data-testid="generated-image-preview"], [aria-busy="true"], [data-loading-indicator], [data-testid*="image-skeleton"], [data-testid*="image-placeholder"]'));
+    // Older ChatGPT layouts expose a plain, empty, rounded image-sized surface
+    // before they mount an img, test id, or loading indicator.
+    if (!IS_GEMINI) for (const node of root.querySelectorAll('div[class], div[style]')) {
+      if (node.querySelector('img') || node.textContent.trim() || node.closest('pre, code')) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.width < 96 || rect.height < 96) continue;
+      const style = getComputedStyle(node);
+      const aspect = (style.aspectRatio && style.aspectRatio !== "auto") || /(?:^|\s)aspect-/.test(node.className);
+      const skeleton = /(?:animate-pulse|skeleton|shimmer)/i.test(node.className);
+      const surface = style.backgroundColor && !["transparent", "rgba(0, 0, 0, 0)"].includes(style.backgroundColor);
+      const rounded = /(?:^|\s)rounded/.test(node.className) || parseFloat(style.borderRadius) > 0;
+      const imageShape = rect.width / rect.height >= 0.25 && rect.width / rect.height <= 4;
+      if (skeleton || (surface && (aspect || (rounded && imageShape)))) explicit.push(node);
+    }
+    return [...new Set(explicit)];
+  }
+
+  function placeholderIsPending(node) {
+    if (node.getAttribute("aria-busy") === "true" || node.hasAttribute("data-loading-indicator")) return true;
+    const images = Array.from(node.querySelectorAll("img"));
+    if (images.length) return images.some(img => !imageIsLoaded(img));
+    // A status role alone often represents loading, not an unavailable image.
+    const status = node.matches('[role="status"]') ? node : node.querySelector('[role="status"]');
+    const unavailable = status && /image unavailable|image was deleted|image failed to load/i.test(status.textContent + " " + status.getAttribute("aria-label"));
+    return !unavailable;
+  }
+
   async function settleImages(job, scroller = getConversationScroller()) {
     let signature = "";
     let stable = 0;
@@ -356,11 +471,8 @@
       assertCurrentJob(job);
       const roots = getConversationRoots();
       const images = roots.flatMap((root) => Array.from(root.querySelectorAll("img"))).filter((img) => isInViewport(img, scroller));
-      const placeholders = roots.flatMap((root) => Array.from(root.querySelectorAll('generated-image, single-image, [data-testid="generated-image-preview"], [aria-busy="true"], [data-loading-indicator]')))
-        .filter((node) => isInViewport(node, scroller));
-      const pending = images.some((img) => !imageIsLoaded(img)) || placeholders.some((node) =>
-        node.getAttribute("aria-busy") === "true" || node.hasAttribute("data-loading-indicator") ||
-        (!node.querySelector("img") && !node.querySelector('[role="status"]:not([aria-busy="true"])')));
+      const placeholders = roots.flatMap(imagePlaceholders).filter((node) => isInViewport(node, scroller, true));
+      const pending = images.some((img) => !imageIsLoaded(img)) || placeholders.some(placeholderIsPending);
       const next = images.map((img) => (img.currentSrc || img.getAttribute("src") || "") + ":" + img.naturalWidth).join("\n") +
         `|${placeholders.length}|${scroller?.scrollHeight}`;
       stable = next === signature && !pending ? stable + 1 : 0;
@@ -419,13 +531,15 @@
     throw new Error("Stopped after scanning a very long conversation. Download the remaining section separately.");
   }
 
-  function collectConversationImages(scroller) {
+  function collectConversationImages(scroller, loadedOnly = false) {
     const seen = new Map();
     const results = [];
 
     for (const root of getConversationRoots()) {
       for (const element of root.querySelectorAll("img, a[href], [style]")) {
-        if (!isInViewport(element, scroller)) continue;
+        if (loadedOnly) {
+          if (!element.matches("img") || !imageIsLoaded(element) || isHidden(element)) continue;
+        } else if (!isInViewport(element, scroller)) continue;
         if (element.matches("img")) {
           addCandidate(results, seen, bestImageSource(element), element, "img");
         } else if (element.matches("a[href]")) {
@@ -527,7 +641,7 @@
       return { ok: false, error: "An image was unloaded. Scroll to it and try again." };
     }
 
-    image.element.scrollIntoView?.({ block: "center", behavior: "instant" });
+    if (job.mode !== "loaded") image.element.scrollIntoView?.({ block: "center", behavior: "instant" });
     await waitForImage(image.element, job);
     if (!isCurrentImage(image)) return { ok: false, retry: true };
     // Some Gemini versions mount the download control only on hover.
@@ -558,12 +672,16 @@
         clearInterval(heartbeat);
         clearTimeout(timeout);
         job.controller.signal.removeEventListener("abort", cancel);
-        port.disconnect();
+        try { port.disconnect(); } catch { /* Reloaded extension. */ }
+        if (result.error) result = { ...result, error: errorMessage(result.error) };
         resolve(result);
       };
       const cancel = () => finish({ ok: false, fatal: true, error: "The conversation changed." });
       // Messages keep the MV3 worker alive while Gemini prepares the original.
-      const heartbeat = setInterval(() => port.postMessage({ type: "ping" }), 15000);
+      const heartbeat = setInterval(() => {
+        try { port.postMessage({ type: "ping" }); }
+        catch (error) { finish({ ok: false, fatal: true, error: errorMessage(error) }); }
+      }, 15000);
       const timeout = setTimeout(() => finish({
         ok: false, fatal: true,
         error: "The full-size download timed out. Check Chrome Downloads before trying again."
@@ -591,7 +709,8 @@
           finish(message);
         }
       });
-      port.postMessage({ type: "prepare", filename: image.filename });
+      try { port.postMessage({ type: "prepare", filename: image.filename }); }
+      catch (error) { finish({ ok: false, fatal: true, error: errorMessage(error) }); }
     });
   }
 
@@ -882,10 +1001,12 @@
       return;
     }
 
-    button.disabled = isBusy;
-    button.setAttribute("aria-busy", String(isBusy));
-    button.setAttribute("aria-label", isBusy ? label : "Download conversation images");
-    button.title = isBusy ? label : "Download conversation images";
+    for (const action of button.getRootNode().querySelectorAll("button")) {
+      action.disabled = isBusy;
+      action.setAttribute("aria-busy", String(isBusy));
+      action.title = isBusy ? label : action.dataset.label;
+      action.setAttribute("aria-label", action.title);
+    }
   }
 
   function showToast(message, tone = "info") {
@@ -924,9 +1045,9 @@
     return container ? [container] : [];
   }
 
-  function isHidden(element) {
+  function isHidden(element, ignoreOwnAriaHidden = false) {
     for (let node = element; node && node !== document.documentElement; node = node.parentElement) {
-      if (node.hidden || node.hasAttribute("inert") || node.getAttribute("aria-hidden") === "true") return true;
+      if (node.hidden || node.hasAttribute("inert") || (node.getAttribute("aria-hidden") === "true" && !(ignoreOwnAriaHidden && node === element))) return true;
       const style = getComputedStyle(node);
       if (style.display === "none" || style.visibility === "hidden" || style.contentVisibility === "hidden") return true;
       const owner = node.getAttribute("data-conversation-id");
@@ -940,7 +1061,12 @@
     return location.protocol === "https:" && CHAT_HOSTS.has(location.hostname);
   }
 
-  function delay(ms) {
+  async function delay(ms) {
+    if (activeJob && document.visibilityState === "hidden") {
+      const result = await chrome.runtime.sendMessage({ type: "GPT_IMAGE_DOWNLOADER_WAIT", ms });
+      if (!result?.ok) throw new Error("Background polling stopped. Refresh the conversation and try again.");
+      return;
+    }
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 })();

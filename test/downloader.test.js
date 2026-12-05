@@ -32,6 +32,9 @@ async function until(predicate) {
 
 function harness(t, html, url = GEMINI) {
   const backgroundRuntime = { onMessage: event(), onConnect: event() };
+  const tabStates = new Map();
+  const tabUpdates = [];
+  const tabs = { onRemoved: event(), onUpdated: event(), get: async id => ({ id, autoDiscardable: true, ...tabStates.get(id) }), update: async (id, changes) => { tabUpdates.push({id, ...changes}); tabStates.set(id, {...tabStates.get(id), ...changes}); } };
   const downloads = { onCreated: event(), onChanged: event(), onDeterminingFilename: event() };
   const webRequest = { onBeforeRequest: event(), onHeadersReceived: event(), onCompleted: event(), onErrorOccurred: event() };
   downloads.search = (query, callback) => callback([]);
@@ -44,7 +47,7 @@ function harness(t, html, url = GEMINI) {
     callback(directDownloads.length + 1000);
   };
   const background = vm.createContext({
-    chrome: { runtime: backgroundRuntime, downloads, webRequest }, URL, Date,
+    chrome: { runtime: backgroundRuntime, downloads, webRequest, tabs }, URL, Date,
     setTimeout(fn, ms) {
       const id = ++timerId;
       timers.set(id, { fn, ms });
@@ -63,6 +66,8 @@ function harness(t, html, url = GEMINI) {
     const dom = new JSDOM(markup, { url: pageUrl, runScripts: "outside-only" });
     doms.push(dom);
     const { window } = dom;
+    tabStates.set(tabId, {url: pageUrl, autoDiscardable: true});
+    Object.defineProperty(window.document, "visibilityState", {configurable:true, get:()=>"visible"});
     Object.defineProperties(window.HTMLImageElement.prototype, {
       complete: { configurable: true, get() { return true; } },
       naturalWidth: { get() { return Number(this.getAttribute("width") || 512); } },
@@ -76,6 +81,7 @@ function harness(t, html, url = GEMINI) {
     const nativeTimeout = window.setTimeout.bind(window);
     window.setTimeout = (fn, ms) => nativeTimeout(fn, ms <= 200 ? 0 : ms);
     const runtime = {
+      id: "test-extension",
       onMessage: event(),
       sendMessage: (message) => new Promise((resolve) => backgroundRuntime.onMessage.emit(
         JSON.parse(JSON.stringify(message)), { url: pageUrl, tab: { id: tabId } }, resolve
@@ -101,7 +107,7 @@ function harness(t, html, url = GEMINI) {
     window.eval(contentSource);
     return {
       window, runtime,
-      start: () => new Promise((resolve) => runtime.onMessage.emit({ type: "GPT_IMAGE_DOWNLOADER_START" }, {}, resolve))
+      start: (mode) => new Promise((resolve) => runtime.onMessage.emit({ type: "GPT_IMAGE_DOWNLOADER_START", mode }, {}, resolve))
     };
   }
   const currentPage = page(html, url);
@@ -113,7 +119,7 @@ function harness(t, html, url = GEMINI) {
     }
   });
   return {
-    ...currentPage, page, downloads, webRequest, directDownloads, backgroundRuntime, suggestions, connections, timers,
+    ...currentPage, page, downloads, webRequest, tabs, tabUpdates, tabStates, directDownloads, backgroundRuntime, suggestions, connections, timers,
     fireTimeout(ms) {
       const entry = [...timers].find(([, timer]) => timer.ms === ms);
       assert.ok(entry, `No ${ms}ms timeout pending`);
@@ -501,7 +507,7 @@ test("a replaced installation removes its old listener and keeps an accessible i
   assert.equal(h.runtime.onMessage.listeners.size, 1);
   const button = h.window.document.getElementById("gpt-image-downloader-root").shadowRoot.querySelector("button");
   assert.equal(button.textContent.trim(), "");
-  assert.equal(button.getAttribute("aria-label"), "Download conversation images");
+  assert.equal(button.getAttribute("aria-label"), "Download full conversation (scroll from top)");
   assert.ok(button.querySelector("svg"));
 });
 
@@ -746,4 +752,155 @@ test("ChatGPT blob images use extension downloads instead of repeated page click
   assert.equal(anchors, 0);
   assert.ok(h.directDownloads.every(d => d.url.startsWith('data:image/webp;base64,')));
   assert.ok(h.directDownloads.every(d => d.filename.startsWith('GPT Images/') && d.filename.endsWith('.webp')));
+});
+
+test('ChatGPT holds dark decorative placeholders until the real image mounts', async (t) => {
+  const h = harness(t, '<main><article data-testid="conversation-turn-1"><div class="rounded-xl" aria-hidden="true" style="width:400px; height:400px; background-color:rgb(35,35,35)"></div></article></main>', 'https://chatgpt.com/c/dark');
+  const tile = h.window.document.querySelector('.rounded-xl');
+  const timeout = h.window.setTimeout.bind(h.window);
+  let polls = 0;
+  h.window.setTimeout = (fn, ms) => {
+    if (ms === 200 && ++polls === 100) {
+      tile.removeAttribute('aria-hidden');
+      tile.innerHTML = '<img src="https://files.oaiusercontent.com/file-loaded.png">';
+    }
+    return timeout(fn, ms);
+  };
+  assert.equal((await h.start()).started, 1);
+  assert.ok(polls >= 100);
+});
+
+test('a loading status inside an image tile is not treated as a finished error', async (t) => {
+  const h = harness(t, '<main><article data-testid="conversation-turn-1"><div data-web-image-tile><div role="status">Loading image</div></div></article></main>', 'https://chatgpt.com/c/status');
+  const tile = h.window.document.querySelector('[data-web-image-tile]');
+  const timeout = h.window.setTimeout.bind(h.window);
+  let polls = 0;
+  h.window.setTimeout = (fn, ms) => {
+    if (ms === 200 && ++polls === 100) tile.innerHTML = '<img src="https://files.oaiusercontent.com/file-loaded.png">';
+    return timeout(fn, ms);
+  };
+  assert.equal((await h.start()).started, 1);
+  assert.ok(polls >= 100);
+});
+
+test('hidden-tab batches use worker polling and restore discardability without activating a tab', async (t) => {
+  const h = harness(t, '<main><article data-testid="conversation-turn-1"><div data-web-image-tile><span role="status">Loading</span></div></article></main>', 'https://chatgpt.com/c/background');
+  Object.defineProperty(h.window.document, 'visibilityState', {get:()=> 'hidden'});
+  let polls = 0;
+  const send = h.runtime.sendMessage;
+  h.runtime.sendMessage = message => {
+    if (message.type === 'GPT_IMAGE_DOWNLOADER_WAIT' && ++polls === 90) {
+      h.window.document.querySelector('[data-web-image-tile]').innerHTML = '<img src="https://files.oaiusercontent.com/file-background.png">';
+    }
+    return send(message);
+  };
+  const result = await h.start();
+  assert.equal(result.started, 1);
+  assert.ok(polls >= 90);
+  assert.deepEqual(h.tabUpdates, [{id:1,autoDiscardable:false},{id:1,autoDiscardable:true}]);
+  assert.equal(h.timers.size, 0);
+});
+
+test('failed batches restore a tab whose automatic discarding was already disabled', async (t) => {
+  const h = harness(t, '<main><article data-testid="conversation-turn-1"><div data-web-image-tile></div></article></main>', 'https://chatgpt.com/c/timeout');
+  h.tabStates.get(1).autoDiscardable = false;
+  assert.equal((await h.start()).ok, false);
+  assert.deepEqual(h.tabUpdates, [{id:1,autoDiscardable:false},{id:1,autoDiscardable:false}]);
+  assert.equal(h.timers.size, 0);
+});
+
+
+test('reloading the source tab releases its background lease', async (t) => {
+  const h = harness(t, '<main></main>', 'https://chatgpt.com/c/reload');
+  await h.runtime.sendMessage({type:'GPT_IMAGE_DOWNLOADER_BATCH_BEGIN', id:'reload-job'});
+  assert.equal(h.tabStates.get(1).autoDiscardable, false);
+  h.tabs.onUpdated.emit(1, {status:'loading'});
+  await until(()=>h.tabStates.get(1).autoDiscardable === true);
+  assert.equal(h.timers.size, 0);
+});
+
+test('invalidated runtime reports refresh instructions and tolerates broken listener cleanup', async (t) => {
+  const h = harness(t, '<main><img src="https://files.oaiusercontent.com/file-one.png"></main>', 'https://chatgpt.com/c/reload');
+  h.runtime.sendMessage = async () => { throw new Error('Extension context invalidated.'); };
+  h.runtime.onMessage.removeListener = () => { throw new Error('Extension context invalidated.'); };
+  const result = await h.start();
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Refresh this conversation tab/);
+  assert.doesNotMatch(result.error, /context invalidated/);
+  assert.equal(h.window.__gptImageDownloaderInstalled, false);
+  assert.equal(h.directDownloads.length, 0);
+  assert.doesNotThrow(()=>h.window.__gptImageDownloaderCleanup());
+});
+
+test('reinjection survives a cleanup function left by an invalidated version', async (t) => {
+  const h = harness(t, '<main><img src="https://files.oaiusercontent.com/file-one.png"></main>', 'https://chatgpt.com/c/reinject');
+  h.window.__gptImageDownloaderCleanup();
+  h.window.__gptImageDownloaderVersion = 'old';
+  h.window.__gptImageDownloaderCleanup = () => { throw new Error('Extension context invalidated.'); };
+  assert.doesNotThrow(()=>h.window.eval(contentSource));
+  assert.equal(h.runtime.onMessage.listeners.size, 1);
+  assert.equal((await h.start()).started, 1);
+});
+
+test('runtime loss during Gemini download settles the batch even if port disconnect throws', async (t) => {
+  const h = harness(t, `<model-response>${card('reload')}</model-response>`);
+  let clicked = false;
+  h.window.document.querySelector('download-generated-image-button button').onclick=()=>{clicked=true;};
+  const resultPromise=h.start();
+  await until(()=>clicked);
+  const connection=h.connections[0];
+  const disconnect=connection.client.disconnect;
+  connection.client.disconnect=()=>{throw new Error('Extension context invalidated.');};
+  h.runtime.id=undefined;
+  connection.client.onDisconnect.emit();
+  const result=await resultPromise;
+  connection.client.disconnect=disconnect;
+  disconnect();
+  assert.equal(result.ok,false);
+  assert.match(result.error,/Refresh this conversation tab/);
+});
+
+test('loaded mode downloads mounted ready images offscreen without scrolling or waiting on placeholders', async (t) => {
+  const h = harness(t, '<main><article data-testid="conversation-turn-1"><img id="ready" src="https://files.oaiusercontent.com/file-ready.png"><img id="pending"><div data-web-image-tile><span role="status">Loading</span></div></article></main>', 'https://chatgpt.com/c/loaded');
+  h.window.document.querySelector('#ready').getBoundingClientRect=()=>({top:-1000,bottom:-500,width:512,height:500});
+  let scrollWrites=0;
+  Object.defineProperty(h.window.document.documentElement,'scrollTop',{get:()=>400,set:()=>scrollWrites++});
+  h.window.HTMLElement.prototype.scrollIntoView=()=>scrollWrites++;
+  const result=await h.start('loaded');
+  assert.equal(result.started,1);
+  assert.equal(result.complete,true);
+  assert.equal(scrollWrites,0);
+  assert.match(h.directDownloads[0].url,/file-ready/);
+});
+
+test('loaded mode returns an empty result without waiting for images to appear', async (t) => {
+  const h = harness(t, '<main><article data-testid="conversation-turn-1"><div data-web-image-tile>Loading</div></article></main>', 'https://chatgpt.com/c/empty');
+  const result=await h.start('loaded');
+  assert.equal(result.ok,false);
+  assert.match(result.error,/No loaded images/);
+  assert.equal(h.directDownloads.length,0);
+});
+
+test('loaded mode preserves Gemini originals without scrolling into view', async (t) => {
+  const h = harness(t, `<model-response>${card('ready')}</model-response>`);
+  let scrolls=0;
+  h.window.HTMLElement.prototype.scrollIntoView=()=>scrolls++;
+  h.window.document.querySelector('download-generated-image-button button').onclick=()=>{h.created(1);h.complete(1);};
+  const result=await h.start('loaded');
+  assert.equal(result.fullSizeCompleted,1);
+  assert.equal(scrolls,0);
+});
+
+test('floating dock exposes two named icon actions and loaded action starts the no-scroll mode', async (t) => {
+  const h = harness(t, '<main><article data-testid="conversation-turn-1"><img src="https://files.oaiusercontent.com/file-ready.png"><div data-web-image-tile>Loading</div></article></main>', 'https://chatgpt.com/c/dock');
+  const shadow=h.window.document.getElementById('gpt-image-downloader-root').shadowRoot;
+  const buttons=shadow.querySelectorAll('button');
+  assert.equal(buttons.length,2);
+  assert.match(buttons[0].getAttribute('aria-label'),/full conversation/);
+  assert.match(buttons[1].getAttribute('aria-label'),/loaded images/);
+  assert.ok([...buttons].every(b=>b.querySelector('svg') && !b.textContent.trim()));
+  buttons[1].click();
+  assert.ok([...buttons].every(b=>b.disabled));
+  await until(()=>h.directDownloads.length===1 && !buttons[1].disabled);
+  assert.ok([...buttons].every(b=>!b.disabled));
 });
